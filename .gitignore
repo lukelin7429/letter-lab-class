@@ -1,0 +1,4 @@
+.claude/
+tools/tts/
+tools/test/
+.DS_Store
