@@ -113,6 +113,7 @@
         <a class="tile t3" href="#/match"><span class="glyph">Bb</span><b>Big &amp; Small</b><small>Match the letters</small></a>
         <a class="tile t5" href="#/listen"><span class="glyph">?</span><b>Listen &amp; Find</b><small>Hear it, tap it</small></a>
         <a class="tile t4" href="#/cvc" style="grid-column:1/-1;min-height:110px"><span class="glyph">cat</span><b>Read Words</b><small>Blend sounds into CVC words: c-a-t, cat</small></a>
+        <a class="tile t7" href="#/speak" style="grid-column:1/-1;min-height:110px"><span class="glyph">say</span><b>Say It</b><small>Read words out loud and get a score</small></a>
         <a class="tile t6" href="#/me" style="grid-column:1/-1;min-height:96px"><span class="glyph">&#9733;</span><b>My Results</b><small>Scores and what to practice next</small></a>
       </div>
       ${tipsHTML(suggest(S).slice(0,1), 'Next step')}
@@ -376,10 +377,165 @@
       <div class="prompt"><div class="muted">Listen, then tap the word you hear</div><div class="row"><button class="big sun" id="replay">Play again</button></div></div>` });
   }
 
+  // ---------- speaking: record, score, give feedback ----------
+  const SPEECH_URL = 'https://letter-lab-speech.luke-904.workers.dev/assess';
+  const PASS = 75, CLOSE = 60, MAX_TRIES = 3, REC_MS = 3000;
+  // IPA from Azure -> the letter a child knows, with a keyword
+  const IPA = {'æ':['a','apple'],'ɛ':['e','egg'],'ɪ':['i','igloo'],'ɑ':['o','octopus'],'ɔ':['o','octopus'],'ʌ':['u','up'],'ə':['u','up'],
+    'i':['ee','see'],'u':['oo','moon'],'eɪ':['ay','day'],'oʊ':['oh','go'],'aɪ':['eye','bike'],'k':['c','cat'],'ɡ':['g','gum'],'dʒ':['j','jam'],
+    'ʃ':['sh','ship'],'tʃ':['ch','chin'],'θ':['th','thin'],'ð':['th','this'],'ŋ':['ng','king'],'j':['y','yes'],'ɹ':['r','red']};
+  const letterOf = p => (IPA[p] || [p])[0];
+  const keyOf = p => (IPA[p] || [p, null])[1];
+  let mic = null; // {ctx, stream, src}
+  async function openMic(){
+    if(mic) return mic;
+    const stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, channelCount:1}});
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    mic = {ctx, stream, src: ctx.createMediaStreamSource(stream)};
+    return mic;
+  }
+  function closeMic(){ if(!mic) return; mic.stream.getTracks().forEach(t => t.stop()); mic.ctx.close().catch(()=>{}); mic = null; }
+  function record(ms, onLevel){
+    return new Promise(async (resolve, reject) => {
+      try{
+        const m = await openMic(); await m.ctx.resume();
+        const proc = m.ctx.createScriptProcessor(4096, 1, 1), chunks = [];
+        proc.onaudioprocess = e => { const d = e.inputBuffer.getChannelData(0); chunks.push(new Float32Array(d));
+          if(onLevel){ let s = 0; for(let i=0;i<d.length;i+=16) s = Math.max(s, Math.abs(d[i])); onLevel(s); } };
+        m.src.connect(proc); proc.connect(m.ctx.destination);
+        const stop = () => { proc.disconnect(); m.src.disconnect(proc); resolve(toWav(chunks, m.ctx.sampleRate)); };
+        record.stop = stop; setTimeout(() => { if(record.stop === stop){ record.stop = null; stop(); } }, ms);
+      }catch(e){ reject(e); }
+    });
+  }
+  function toWav(chunks, rate){
+    const total = chunks.reduce((n,c) => n + c.length, 0), all = new Float32Array(total); let o = 0;
+    chunks.forEach(c => { all.set(c, o); o += c.length; });
+    const ratio = rate / 16000, n = Math.floor(total / ratio), pcm = new Int16Array(n);
+    for(let i=0;i<n;i++){ const a = Math.floor(i*ratio), b = Math.min(total, Math.floor((i+1)*ratio)); let s = 0; for(let k=a;k<b;k++) s += all[k]; s /= Math.max(1, b-a);
+      pcm[i] = Math.max(-32768, Math.min(32767, s * 32767)); }
+    const buf = new ArrayBuffer(44 + n*2), v = new DataView(buf), w = (p,s) => [...s].forEach((c,i) => v.setUint8(p+i, c.charCodeAt(0)));
+    w(0,'RIFF'); v.setUint32(4, 36 + n*2, true); w(8,'WAVE'); w(12,'fmt '); v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,1,true);
+    v.setUint32(24,16000,true); v.setUint32(28,32000,true); v.setUint16(32,2,true); v.setUint16(34,16,true); w(36,'data'); v.setUint32(40, n*2, true);
+    new Int16Array(buf, 44).set(pcm);
+    return new Blob([buf], {type:'audio/wav'});
+  }
+  // Azure's own score is generous (cut read as "cat" still gets ~84), so a sound whose best match
+  // is a different sound counts as wrong and is capped at 40.
+  function scoreWord(word, r){
+    // Nothing heard, or the word left out entirely: ask again without using up a try.
+    if(r.status !== 'Success' || r.error === 'Omission' || !r.phonemes.length) return {silent:true};
+    const sounds = r.phonemes.map(p => {
+      const top = p.top && p.top[0], wrong = top && top[0] !== p.p && top[1] - (p.top.find(t => t[0] === p.p) || [0,0])[1] > 15;
+      return {p: p.p, heard: wrong ? top[0] : null, score: wrong ? Math.min(p.acc, 40) : p.acc};
+    });
+    const score = Math.round(sounds.reduce((s,x) => s + x.score, 0) / sounds.length);
+    return {score, sounds, letters: sounds.length === word.length};
+  }
+  function speakWords(fi){
+    return fi === 'mix' ? pick(FAM.flatMap(f => f[1]), 10) : shuffle(FAM[fi][1]);
+  }
+  function speakHome(){
+    screen('Say It', `
+      <div class="muted small">Read the word out loud. The app listens and gives you a score.<br><span class="zh">把字念出來，App 會聽並給你分數。</span></div>
+      <div class="fam" style="margin-top:12px"><button data-i="mix" style="grid-column:1/-1">Mixed words (10)</button>
+        ${FAM.map((f,i) => `<button data-i="${i}">${f[0]}</button>`).join('')}</div>
+      <p class="note">Use a quiet place. The first time, tap Allow so the app can use the microphone.<br>Your voice is sent to Microsoft only to score it. It is not saved.</p>`);
+    $$('.fam button').forEach(b => b.onclick = () => { location.hash = '#/speak/' + b.dataset.i; });
+  }
+  function speakGame(fi){
+    if(fi !== 'mix' && !FAM[fi]) return speakHome();
+    const words = speakWords(fi), best = [], heardBad = [];
+    let k = 0;
+    function word(){
+      if(k >= words.length) return finish();
+      const w = words[k]; let tries = 0, busy = false;
+      screen('Say It', `
+        <div class="prompt">
+          <div class="muted">Read this word</div>
+          <div class="tiles-word" id="tw">${w.split('').map(c => `<span class="lt ${VOWELS.includes(c)?'v':''}">${c}</span>`).join('')}</div>
+          <div class="row"><button class="big rec" id="rec"><span class="dot"></span><span id="recl">Tap and read</span></button></div>
+          <div class="meter" id="meter"><i></i></div>
+          <div id="res" class="speak-res"></div>
+          <div class="row" id="after" hidden>
+            <button class="big soft" id="listen">Listen</button>
+            <button class="big soft" id="again">Try again</button>
+            <button class="big green" id="next">${k === words.length-1 ? 'Finish' : 'Next word'}</button>
+          </div>
+        </div>
+        <div class="progress">${words.map((_,j) => `<i class="${j<k?(best[j]>=PASS?'ok':'no'):j===k?'now':''}"></i>`).join('')}</div>`);
+      const recB = $('#rec'), res = $('#res'), bar = $('#meter i'), after = $('#after');
+      $('#listen').onclick = () => play(wordA(w));
+      $('#next').onclick = () => { if(best[k] == null) best[k] = 0; k++; word(); };
+      $('#again').onclick = () => go();
+      recB.onclick = () => { if(record.stop){ const s = record.stop; record.stop = null; s(); } else go(); };
+      async function go(){
+        if(busy) return; busy = true; player.pause();
+        after.hidden = true; res.innerHTML = ''; $$('#tw .lt').forEach(t => t.className = 'lt ' + (VOWELS.includes(t.textContent)?'v':''));
+        recB.classList.add('on'); $('#recl').textContent = 'Listening... tap when done';
+        let blob;
+        try{ blob = await record(REC_MS, lv => bar.style.width = Math.min(100, lv*250) + '%'); }
+        catch(e){ busy = false; recB.classList.remove('on'); $('#recl').textContent = 'Tap and read';
+          res.innerHTML = `<div class="feedback try">The microphone is off.</div><div class="muted small">Allow the microphone in the browser settings, then try again.<br><span class="zh">請在瀏覽器設定允許使用麥克風。</span></div>`; return; }
+        recB.classList.remove('on'); bar.style.width = '0'; $('#recl').textContent = 'Checking...'; recB.disabled = true;
+        let r;
+        try{
+          const resp = await fetch(SPEECH_URL + '?w=' + encodeURIComponent(w), {method:'POST', headers:{'Content-Type':'audio/wav'}, body: blob});
+          r = await resp.json(); if(!resp.ok) throw new Error(r.error || resp.status);
+        }catch(e){ r = null; }
+        busy = false; recB.disabled = false; $('#recl').textContent = 'Tap and read';
+        if(!r){ res.innerHTML = `<div class="feedback try">Can't check right now.</div><div class="muted small">Check the internet and try again.<br><span class="zh">請檢查網路後再試一次。</span></div>`; after.hidden = false; return; }
+        const s = scoreWord(w, r);
+        if(s.silent){ res.innerHTML = `<div class="feedback try">I didn't hear you.</div><div class="muted small">Read a little louder, close to the tablet.<br><span class="zh">大聲一點，靠近平板念。</span></div>`; return; }
+        tries++; best[k] = Math.max(best[k] || 0, s.score);
+        const tiles = $$('#tw .lt');
+        if(s.letters) s.sounds.forEach((x,j) => tiles[j].classList.add(x.score >= PASS ? 'good-l' : x.score >= CLOSE ? 'close-l' : 'bad-l'));
+        const bad = s.sounds.filter(x => x.heard), weakest = s.sounds.slice().sort((a,b) => a.score - b.score)[0];
+        bad.forEach(x => heardBad.push({a: x.p, p: x.heard, w}));
+        let msg, cls, help = '';
+        if(s.score >= PASS){ msg = 'Great!'; cls = 'good'; if(tries === 1) star(); }
+        else if(s.score >= CLOSE){ msg = 'Almost! Try once more.'; cls = 'try'; }
+        else { msg = 'Listen, then try again.'; cls = 'try'; }
+        if(bad.length){ const x = bad[0], kw2 = keyOf(x.p);
+          help = `Your <b>${esc(letterOf(x.p))}</b> sounded like <b>${esc(letterOf(x.heard))}</b>.${kw2 ? ` Say <b>${esc(letterOf(x.p))}</b> as in <i>${esc(kw2)}</i>.` : ''}`; }
+        else if(s.score < PASS && weakest && s.letters) help = `Say the <b>${esc(w[s.sounds.indexOf(weakest)])}</b> sound more clearly.`;
+        res.innerHTML = `<div class="pct ${cls}">${s.score}%</div><div class="feedback ${cls}">${msg}</div>${help ? `<div class="small">${help}</div>` : ''}`;
+        after.hidden = false;
+        $('#again').hidden = s.score >= PASS || tries >= MAX_TRIES;
+        if(s.score >= PASS) play(wordA(w)); else if(s.score < CLOSE) play(wordA(w));
+      }
+    }
+    function finish(){
+      closeMic();
+      const n = words.length, ok = best.filter(x => x >= PASS).length, pct = Math.round(best.reduce((a,b) => a + b, 0) / n);
+      const mode = fi === 'mix' ? 'mixed' : FAM[fi][0];
+      const before = S.games.filter(g => g.g === 'speak' && g.m === mode), prev = before.reduce((m,g) => Math.max(m, g.pct), -1);
+      const miss = words.map((w,j) => ({a: w, s: best[j]})).filter(x => x.s < PASS).map(x => ({a: x.a, p: '', s: x.s}));
+      const g = {g:'speak', m: mode, ok, n, pct, miss, sounds: heardBad.slice(0,20), words: words.map((w,j) => [w, best[j]])};
+      logGame(g);
+      const tips = suggest(S, g);
+      screen('Say It', `<div class="prompt done-card"><div class="muted">Your reading score</div><div class="score">${pct}%</div>
+        <div style="font-family:var(--kid);font-size:24px;margin-top:6px">${pct>=PASS?'Super reading!':pct>=CLOSE?'Good work!':'Keep practicing!'}</div>
+        <div class="muted small" style="margin-top:4px">${ok} of ${n} words at ${PASS}% or more &middot; ${prev < 0 ? 'First time! Great start.' : pct > prev ? 'New best score!' : 'Your best: ' + prev + '%'}</div>
+        <div class="wordscores">${words.map((w,j) => `<span class="${best[j]>=PASS?'ok':best[j]>=CLOSE?'mid':'no'}">${w} <b>${best[j]}%</b></span>`).join('')}</div>
+        <div class="row"><button class="big blue" id="again">Play again</button><a class="big soft" style="text-decoration:none" href="#/me">My results</a><a class="big soft" style="text-decoration:none" href="#/">Home</a></div></div>
+        ${tipsHTML(tips.slice(0,2), 'Tips for you')}`);
+      $('#again').onclick = () => speakGame(fi);
+    }
+    word();
+  }
+
   // ---------- results and suggestions ----------
-  const GAME_NAMES = {match:'Big & Small', listen:'Listen & Find', cvc:'Word game'};
+  const GAME_NAMES = {match:'Big & Small', listen:'Listen & Find', cvc:'Word game', speak:'Say It'};
+  const frac = g => g.pct != null ? g.pct/100 : g.ok/g.n;           // 0..1 score of one game
+  const shown = g => g.pct != null ? g.pct + '%' : g.ok + ' / ' + g.n; // how a score is written
+  const avgOf = (gs) => gs.length ? Math.round(100 * gs.reduce((a,x) => a + frac(x), 0) / gs.length) : null;
+  const quizAvg = st => avgOf(st.games.filter(g => g.g !== 'speak'));
+  const readAvg = st => avgOf(st.games.filter(g => g.g === 'speak'));
+  const SOUND_HOW = {'æ':['open your mouth wide','嘴巴張大'],'ɛ':['smile a little','嘴角微微往兩邊拉'],'ɪ':['keep it short and quick','短短的、快快的'],
+    'ɑ':['open your mouth round and low','嘴巴張開成圓形'],'ʌ':['relax your mouth','嘴巴放鬆']};
   const MODE_NAMES = {U:'Big \u2192 small', L:'small \u2192 Big', name:'Letter names', sound:'Letter sounds'};
-  const gameLabel = g => GAME_NAMES[g.g] + (g.g === 'cvc' ? ' ' + g.m : ' (' + (MODE_NAMES[g.m]||g.m) + ')');
+  const gameLabel = g => GAME_NAMES[g.g] + (g.g === 'cvc' || (g.g === 'speak' && g.m !== 'mixed') ? ' ' + g.m : g.g === 'speak' ? ' (mixed words)' : ' (' + (MODE_NAMES[g.m]||g.m) + ')');
   const SHORT = {a:'short a', e:'short e', i:'short i', o:'short o', u:'short u'};
   const ul = l => l.toUpperCase() + l;
   const join = a => a.length < 2 ? a.join('') : a.slice(0,-1).join(', ') + ' and ' + a[a.length-1];
@@ -422,6 +578,17 @@
       tips.push({en:`Words with ${SHORT[v]} were hard (${join(words)}). Practice ${join(fams)}: tap each letter, then read the word.`,
         zh:`${SHORT[v]} 的字比較難（${joinZh(words)}），再練習 ${joinZh(fams)}：一個一個字母點，再念整個字。`, href:'#/cvc/' + famFor(v), key:'cvc'});
     }
+    // Say It: sounds read as a different sound, then words under the pass mark
+    const sc = {}, scHeard = {};
+    pool.filter(x => x.g === 'speak').flatMap(x => x.sounds || []).forEach(x => { sc[x.a] = (sc[x.a]||0) + 1; (scHeard[x.a] = scHeard[x.a] || {})[x.p] = (scHeard[x.a][x.p]||0) + 1; });
+    top(sc, 2).forEach(ph => {
+      const heard = top(scHeard[ph], 1)[0], how = SOUND_HOW[ph], kw = keyOf(ph);
+      tips.push({en:`Your ${letterOf(ph)} sometimes sounded like ${letterOf(heard)}.${kw ? ` Say ${letterOf(ph)} as in ${kw}` : ''}${how ? ': ' + how[0] + '.' : '.'}`,
+        zh:`你的 ${letterOf(ph)} 有時聽起來像 ${letterOf(heard)}。${kw ? `念 ${letterOf(ph)} 要像 ${kw} 的 ${letterOf(ph)}` : ''}${how ? '，' + how[1] : ''}。`, href:'#/speak', key:'speak'});
+    });
+    const lastScore = {}; pool.filter(x => x.g === 'speak').forEach(x => (x.words || []).forEach(([w, v]) => lastScore[w] = v)); // latest try of each word
+    const low = Object.keys(lastScore).filter(w => lastScore[w] < PASS).slice(0,4);
+    if(low.length) tips.push({en:`Read these words again: ${join(low)}.`, zh:`再念一次這些字：${joinZh(low)}。`, href:'#/speak', key:'speak'});
     // Trace: letters that failed more than they passed (whole history; not for a single game)
     if(!just){
       const hard = Object.entries(st.tries).filter(([k,t]) => t.no >= 2 && t.no > t.ok).sort((a,b) => b[1].no - a[1].no).slice(0,3)
@@ -432,12 +599,12 @@
       Object.values(by).forEach(list => {
         if(list.length < 2) return;
         const a = list[list.length-2], b = list[list.length-1];
-        if(b.ok/b.n > a.ok/a.n && b.at > Date.now() - 7*864e5)
-          tips.unshift({en:`Your ${gameLabel(b)} score went up from ${a.ok} to ${b.ok}. Well done!`, zh:`你的 ${gameLabel(b)} 分數從 ${a.ok} 進步到 ${b.ok}，很棒！`, good:true});
+        if(frac(b) > frac(a) && b.at > Date.now() - 7*864e5)
+          tips.unshift({en:`Your ${gameLabel(b)} score went up from ${shown(a)} to ${shown(b)}. Well done!`, zh:`你的 ${gameLabel(b)} 分數從 ${shown(a)} 進步到 ${shown(b)}，很棒！`, good:true});
       });
       // Not tried yet
       const played = new Set(st.games.map(g => g.g + (g.g === 'listen' ? g.m : '')));
-      const next = [['match','Big & Small','#/match','大小寫配對'],['listenname','Listen & Find','#/listen','聽字母'],['cvc','Read Words','#/cvc','讀單字']]
+      const next = [['match','Big & Small','#/match','大小寫配對'],['listenname','Listen & Find','#/listen','聽字母'],['cvc','Read Words','#/cvc','讀單字'],['speak','Say It','#/speak','念單字']]
         .find(([k]) => !played.has(k));
       if(next) tips.push({en:`Try ${next[1]} next.`, zh:`下一個試試 ${next[1]}（${next[3]}）。`, href:next[2], key:'new'});
       else if(hasSounds() && !played.has('listensound'))
@@ -457,27 +624,28 @@
   const fmtDate = t => new Date(t).toLocaleString('en-US', {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'});
   function summary(st){
     const by = {};
-    st.games.forEach(g => { const k = gameLabel(g); const o = by[k] = by[k] || {n:0, last:null, best:0}; o.n++; o.last = g; o.best = Math.max(o.best, g.ok/g.n); });
+    st.games.forEach(g => { const k = gameLabel(g); const o = by[k] = by[k] || {n:0, last:null, best:0}; o.n++; o.last = g; o.best = Math.max(o.best, frac(g)); });
     return by;
   }
   function resultsBody(st, forTeacher){
     const by = summary(st), traced = Object.keys(st.traced).length;
-    const all = st.games, pct = all.length ? Math.round(100 * all.reduce((s,g) => s + g.ok/g.n, 0) / all.length) : null;
+    const all = st.games, pct = quizAvg(st), rd = readAvg(st);
     return `
       <div class="statrow">
         <div class="stat"><b>${st.stars}</b><small>stars</small></div>
         <div class="stat"><b>${all.length}</b><small>games played</small></div>
-        <div class="stat"><b>${pct==null?'&ndash;':pct+'%'}</b><small>average score</small></div>
+        <div class="stat"><b>${pct==null?'&ndash;':pct+'%'}</b><small>game score</small></div>
+        <div class="stat"><b>${rd==null?'&ndash;':rd+'%'}</b><small>reading score</small></div>
         <div class="stat"><b>${traced}<span class="of">/52</span></b><small>letters traced</small></div>
       </div>
       ${tipsHTML(forTeacher ? suggest(st).map(t => Object.assign({}, t, {href:null})) : suggest(st).slice(0,4), forTeacher ? 'Suggestions' : 'What to practice next')}
       <h2>Scores</h2>
       ${Object.keys(by).length ? `<table class="tbl"><thead><tr><th>Game</th><th>Played</th><th>Last</th><th>Best</th></tr></thead><tbody>
-        ${Object.entries(by).map(([k,o]) => `<tr><td>${esc(k)}</td><td>${o.n}</td><td>${o.last.ok} / ${o.last.n}</td><td>${Math.round(o.best*o.last.n)} / ${o.last.n}</td></tr>`).join('')}
+        ${Object.entries(by).map(([k,o]) => `<tr><td>${esc(k)}</td><td>${o.n}</td><td>${shown(o.last)}</td><td>${o.last.pct != null ? Math.round(o.best*100) + '%' : Math.round(o.best*o.last.n) + ' / ' + o.last.n}</td></tr>`).join('')}
       </tbody></table>` : '<p class="muted small">No games yet. Play a game to see your score here.</p>'}
       ${all.length ? `<h2>Recent games</h2><table class="tbl"><tbody>
-        ${all.slice(-12).reverse().map(g => `<tr><td>${esc(gameLabel(g))}<div class="muted small">${fmtDate(g.at)}</div></td><td class="num">${g.ok} / ${g.n}</td>
-          <td class="small">${(g.miss||[]).length ? 'Missed: ' + esc([...new Set(g.miss.map(x => x.a))].join(', ')) : 'All correct'}</td></tr>`).join('')}
+        ${all.slice(-12).reverse().map(g => `<tr><td>${esc(gameLabel(g))}<div class="muted small">${fmtDate(g.at)}</div></td><td class="num">${shown(g)}</td>
+          <td class="small">${g.g === 'speak' ? esc((g.words||[]).map(([w,sc]) => w + ' ' + sc + '%').join(', ')) : (g.miss||[]).length ? 'Missed: ' + esc([...new Set(g.miss.map(x => x.a))].join(', ')) : 'All correct'}</td></tr>`).join('')}
       </tbody></table>` : ''}`;
   }
   function myResults(){
@@ -510,10 +678,10 @@
     const rows = list.filter(([,s]) => s.cls === teacherClass);
     screen('Class results', `
       ${classes.length ? `<div class="seg wrap">${classes.map(c => `<button class="${c===teacherClass?'on':''}" data-c="${esc(c)}">Class ${esc(c)}</button>`).join('')}</div>` : ''}
-      ${rows.length ? `<table class="tbl click" style="margin-top:12px"><thead><tr><th>No.</th><th>Name</th><th>Games</th><th>Avg</th><th>Traced</th><th>Last played</th><th>Needs practice</th></tr></thead><tbody>
-        ${rows.map(([id,s]) => { const g = s.games, avg = g.length ? Math.round(100*g.reduce((a,x) => a + x.ok/x.n, 0)/g.length) + '%' : '&ndash;';
+      ${rows.length ? `<table class="tbl click" style="margin-top:12px"><thead><tr><th>No.</th><th>Name</th><th>Games</th><th>Game score</th><th>Reading</th><th>Traced</th><th>Last played</th><th>Needs practice</th></tr></thead><tbody>
+        ${rows.map(([id,s]) => { const g = s.games, qa = quizAvg(s), ra = readAvg(s), avg = qa == null ? '&ndash;' : qa + '%', rd = ra == null ? '&ndash;' : ra + '%';
           const need = suggest(s).find(t => !t.good && t.key !== 'new');
-          return `<tr data-id="${esc(id)}"><td class="num">${s.seat}</td><td><b>${esc(s.name)}</b></td><td class="num">${g.length}</td><td class="num">${avg}</td><td class="num">${Object.keys(s.traced).length}</td>
+          return `<tr data-id="${esc(id)}"><td class="num">${s.seat}</td><td><b>${esc(s.name)}</b></td><td class="num">${g.length}</td><td class="num">${avg}</td><td class="num">${rd}</td><td class="num">${Object.keys(s.traced).length}</td>
             <td class="small">${s.last ? fmtDate(s.last) : '&ndash;'}</td><td class="small">${need ? esc(need.en) : ''}</td></tr>`; }).join('')}
       </tbody></table>` : '<p class="muted">No students have played on this tablet yet.</p>'}
       <h2>Download</h2>
@@ -551,14 +719,14 @@
     const list = sortedStudents().map(([,s]) => Object.assign(blank(), s));
     let rows;
     if(kind === 'summary'){
-      rows = [['Class','Seat','Name','Stars','Games played','Average score %','Letters traced (of 52)','Last played','Suggestions']];
+      rows = [['Class','Seat','Name','Stars','Games played','Game score %','Reading score %','Letters traced (of 52)','Last played','Suggestions']];
       list.forEach(s => { const g = s.games;
-        rows.push([s.cls, s.seat, s.name, s.stars, g.length, g.length ? Math.round(100*g.reduce((a,x) => a + x.ok/x.n, 0)/g.length) : '',
+        rows.push([s.cls, s.seat, s.name, s.stars, g.length, quizAvg(s) ?? '', readAvg(s) ?? '',
           Object.keys(s.traced).length, day(s.last), suggest(s).filter(t => !t.good).map(t => t.en).join(' | ')]); });
     } else {
-      rows = [['Class','Seat','Name','Date','Game','Score','Out of','Percent','Missed']];
-      list.forEach(s => s.games.forEach(g => rows.push([s.cls, s.seat, s.name, day(g.at), gameLabel(g), g.ok, g.n, Math.round(100*g.ok/g.n),
-        [...new Set((g.miss||[]).map(x => x.a))].join(' ')])));
+      rows = [['Class','Seat','Name','Date','Game','Correct or passed','Out of','Percent','Missed or below ' + PASS + '%','Word scores']];
+      list.forEach(s => s.games.forEach(g => rows.push([s.cls, s.seat, s.name, day(g.at), gameLabel(g), g.ok, g.n, Math.round(100*frac(g)),
+        [...new Set((g.miss||[]).map(x => x.a))].join(' '), (g.words||[]).map(([w,sc]) => w + ' ' + sc).join('; ')])));
     }
     const blob = new Blob(['\ufeff' + rows.map(r => r.map(q).join(',')).join('\r\n')], {type:'text/csv'});
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
@@ -581,7 +749,10 @@
     if((m = h.match(/^#\/teacher\/(.+)$/))) return teacherGate(() => teacherStudent(decodeURIComponent(m[1])));
     if(h === '#/check') return soundCheck();
     if(!S) return signIn();
+    if(!h.startsWith('#/speak/')) closeMic();
     if(h === '#/me') return myResults();
+    if(h === '#/speak') return speakHome();
+    if((m = h.match(/^#\/speak\/(mix|\d+)$/))) return speakGame(m[1] === 'mix' ? 'mix' : +m[1]);
     if(h === '#/letters') return letterGrid();
     if((m = h.match(/^#\/letter\/([a-z])$/))) return letterPage(m[1]);
     if((m = h.match(/^#\/trace\/([a-z])$/))) return traceScreen(m[1]);
@@ -593,7 +764,7 @@
   }
   back.onclick = () => {
     const h = location.hash;
-    location.hash = h.startsWith('#/letter/') ? '#/letters' : h.match(/^#\/cvc\/\d/) ? '#/cvc' : h.startsWith('#/teacher/') || (h === '#/check' && teacherOK) ? '#/teacher' : '#/';
+    location.hash = h.startsWith('#/letter/') ? '#/letters' : h.match(/^#\/cvc\/\d/) ? '#/cvc' : h.startsWith('#/speak/') ? '#/speak' : h.startsWith('#/teacher/') || (h === '#/check' && teacherOK) ? '#/teacher' : '#/';
   };
   window.addEventListener('hashchange', route);
   route();
